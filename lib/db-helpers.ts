@@ -34,7 +34,7 @@ export async function fetchBoardPrizes(): Promise<Prize[]> {
       .map((w: LotteryWinner) => ({
         id: w.emp_id,
         name: `${w.emp_cname || w.emp_ename || 'Unknown'} (${w.emp_id})`,
-        department: w.emp_factory || 'General',
+        department: w.emp_factory || '', // 沒有廠別就留白
         wonAt: new Date(w.won_at).getTime(),
       }));
 
