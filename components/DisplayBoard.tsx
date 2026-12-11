@@ -27,6 +27,9 @@ const maskName = (fullName: string): string => {
   const namePart = match[1].trim(); // Chinese name part
   const idPart = match[2] || ''; // Employee ID part (with parenthesis)
 
+  // 「待補資料」是佔位用的名稱，不遮罩
+  if (namePart === '待補資料') return fullName;
+
   // Mask only the middle characters of the Chinese name
   if (namePart.length <= 2) {
     return fullName; // Don't mask if name is too short
