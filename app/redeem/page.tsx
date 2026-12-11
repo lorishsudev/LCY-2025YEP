@@ -3,11 +3,13 @@
 /**
  * 手動兌獎頁（PDA 故障或條碼掃不到時的備援）
  * - 下拉選擇獎項
- * - 輸入工號 / 姓名 / 廠別；工號欄位可直接貼上或用 USB 掃描槍掃入「工號/姓名/廠別」，會自動拆開
+ * - 兩種輸入方式：
+ *   快速輸入：只輸入工號，從摸彩券名單（raffle_ticket）帶出該員的條碼內容後寫入
+ *   完整條碼：自行輸入整串條碼「工號/姓名/廠別」（也可用 USB 掃描槍掃入）
  * - 寫入規則與 PDA 相同：同一人只能得獎一次、不可超過獎項名額
  */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 interface Award {
   id: string;
@@ -26,19 +28,25 @@ interface Winner {
 }
 
 type Message = { type: 'success' | 'error'; text: string } | null;
+type InputMode = 'quick' | 'full';
+
+const MODES: { id: InputMode; label: string; hint: string; placeholder: string }[] = [
+  { id: 'quick', label: '快速輸入', hint: '只輸入工號，自動從摸彩券名單帶出條碼', placeholder: '例：A00000708' },
+  { id: 'full', label: '完整條碼', hint: '輸入整串條碼：工號/姓名/廠別', placeholder: '例：A00000708/洪景峰/林園廠' },
+];
 
 export default function RedeemPage() {
   const [awards, setAwards] = useState<Award[]>([]);
   const [counts, setCounts] = useState<Record<string, number>>({});
   const [awardId, setAwardId] = useState('');
   const [winners, setWinners] = useState<Winner[]>([]);
-  const [empId, setEmpId] = useState('');
-  const [cname, setCname] = useState('');
-  const [factory, setFactory] = useState('');
+  const [mode, setMode] = useState<InputMode>('quick');
+  const [input, setInput] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [loading, setLoading] = useState(true);
   const [message, setMessage] = useState<Message>(null);
-  const empIdRef = useRef<HTMLInputElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const focusInput = () => setTimeout(() => inputRef.current?.focus(), 0);
 
   const loadAll = useCallback(async () => {
     const [awardRes, winnerRes] = await Promise.all([
@@ -76,43 +84,40 @@ export default function RedeemPage() {
   const used = awardId ? counts[awardId] || 0 : 0;
   const isFull = !!currentAward && used >= currentAward.num;
 
-  const factories = useMemo(
-    () => Array.from(new Set(winners.map(w => w.emp_factory).filter(Boolean))) as string[],
-    [winners]
-  );
-
-  const resetForm = () => {
-    setEmpId('');
-    setCname('');
-    setFactory('');
-    setTimeout(() => empIdRef.current?.focus(), 0);
-  };
-
-  // 工號欄位輸入整串條碼時自動拆開
-  const handleEmpIdChange = (value: string) => {
-    if (value.includes('/')) {
-      const [id = '', name = '', fac = ''] = value.split('/').map(s => s.trim());
-      setEmpId(id);
-      if (name) setCname(name);
-      if (fac) setFactory(fac);
-    } else {
-      setEmpId(value);
+  /**
+   * 將輸入轉成條碼（工號/姓名/廠別）
+   * 快速輸入：以工號查摸彩券名單，取其 qrcode 內容
+   */
+  const resolveBarcode = async (raw: string): Promise<string | null> => {
+    if (mode === 'full') return raw;
+    const res = await fetch(`/api/tickets?emp_id=${encodeURIComponent(raw)}`, { cache: 'no-store' });
+    if (res.status === 404) {
+      setMessage({ type: 'error', text: `摸彩券名單查無工號：${raw}` });
+      return null;
     }
+    if (!res.ok) throw new Error(`查詢摸彩券失敗（HTTP ${res.status}）`);
+    const json = await res.json();
+    return json.data.qrcode as string;
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (submitting || !currentAward) return;
-    const id = empId.trim();
-    const name = cname.trim();
-    if (!id || !name) {
-      setMessage({ type: 'error', text: '請輸入工號與姓名' });
-      return;
-    }
+    const raw = input.trim();
+    if (!raw) return;
 
     setSubmitting(true);
     setMessage(null);
     try {
+      const barcode = await resolveBarcode(raw);
+      if (!barcode) return;
+      const parts = barcode.split('/').map(p => p.trim());
+      const [id, name, factory] = parts;
+      if (parts.length !== 3 || !id || !name) {
+        setMessage({ type: 'error', text: `條碼格式錯誤，應為「工號/姓名/廠別」：${barcode}` });
+        return;
+      }
+
       // 送出前再確認一次名額（其他 PDA 可能同時在輸入）
       const latest = await fetch(`/api/winners?award_id=${currentAward.id}`, { cache: 'no-store' }).then(r => r.json());
       if ((latest.data?.length || 0) >= currentAward.num) {
@@ -130,7 +135,7 @@ export default function RedeemPage() {
           emp_id: id,
           emp_cname: name,
           emp_ename: '',
-          emp_factory: factory.trim(),
+          emp_factory: factory,
         }),
       });
 
@@ -145,13 +150,14 @@ export default function RedeemPage() {
         throw new Error(err.error || `HTTP ${res.status}`);
       }
 
-      setMessage({ type: 'success', text: `已登記：${name}（${id}）→ ${currentAward.award}` });
-      resetForm();
-      await refresh();
+      setMessage({ type: 'success', text: `已登記：${barcode} → ${currentAward.award}` });
+      setInput('');
+      refresh(); // 不等待，讓下一筆可以馬上輸入
     } catch (err) {
       setMessage({ type: 'error', text: `登記失敗：${(err as Error).message}` });
     } finally {
       setSubmitting(false);
+      focusInput();
     }
   };
 
@@ -186,7 +192,7 @@ export default function RedeemPage() {
                 setMessage(null);
                 setWinners([]);
                 refresh(e.target.value);
-                setTimeout(() => empIdRef.current?.focus(), 0);
+                focusInput();
               }}
             >
               <option value="">{loading ? '載入中...' : '請選擇獎項'}</option>
@@ -211,51 +217,44 @@ export default function RedeemPage() {
                 </span>
               </div>
 
+              <div className="grid grid-cols-2 gap-1 rounded-lg bg-gray-100 p-1">
+                {MODES.map(m => (
+                  <button
+                    key={m.id}
+                    type="button"
+                    onClick={() => {
+                      setMode(m.id);
+                      setInput('');
+                      setMessage(null);
+                      focusInput();
+                    }}
+                    className={`rounded-md py-2 text-sm font-semibold ${
+                      mode === m.id ? 'bg-white shadow text-gray-900' : 'text-gray-500 hover:text-gray-700'
+                    }`}
+                  >
+                    {m.label}
+                  </button>
+                ))}
+              </div>
+
               <label className="block">
-                <span className="text-sm font-semibold">工號 *</span>
+                <span className="text-sm font-semibold">{mode === 'quick' ? '工號' : '條碼內容'}</span>
+                <span className="ml-2 text-xs text-gray-500">{MODES.find(m => m.id === mode)!.hint}</span>
                 <input
-                  ref={empIdRef}
+                  ref={inputRef}
                   className="mt-1 w-full rounded-lg border border-gray-300 p-3 text-base font-mono"
-                  placeholder="例：A00012345，或掃入 工號/姓名/廠別"
-                  value={empId}
-                  onChange={e => handleEmpIdChange(e.target.value)}
+                  placeholder={MODES.find(m => m.id === mode)!.placeholder}
+                  value={input}
+                  onChange={e => setInput(e.target.value)}
                   disabled={isFull}
                   autoComplete="off"
                   autoFocus
                 />
               </label>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                <label className="block">
-                  <span className="text-sm font-semibold">姓名 *</span>
-                  <input
-                    className="mt-1 w-full rounded-lg border border-gray-300 p-3 text-base"
-                    value={cname}
-                    onChange={e => setCname(e.target.value)}
-                    disabled={isFull}
-                    autoComplete="off"
-                  />
-                </label>
-                <label className="block">
-                  <span className="text-sm font-semibold">廠別</span>
-                  <input
-                    className="mt-1 w-full rounded-lg border border-gray-300 p-3 text-base"
-                    value={factory}
-                    onChange={e => setFactory(e.target.value)}
-                    disabled={isFull}
-                    list="factory-list"
-                    autoComplete="off"
-                  />
-                  <datalist id="factory-list">
-                    {factories.map(f => (
-                      <option key={f} value={f} />
-                    ))}
-                  </datalist>
-                </label>
-              </div>
 
               <button
                 type="submit"
-                disabled={submitting || isFull}
+                disabled={submitting || isFull || !input.trim()}
                 className="w-full rounded-lg bg-gray-900 py-3 text-base font-semibold text-white hover:bg-gray-700 disabled:bg-gray-400"
               >
                 {submitting ? '登記中...' : isFull ? '名額已滿' : '登記得獎'}
